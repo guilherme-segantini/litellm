@@ -8,6 +8,7 @@ from typing import Final
 import httpx
 from pydantic import TypeAdapter
 
+import litellm
 from litellm.litellm_core_utils.core_helpers import iter_items, json_contains, require_get, set_item, subscript
 from litellm.llms.base_llm.chat.transformation import BaseConfig, BaseLLMException
 from litellm.types.llms.openai import OpenAIChatCompletionChunk
@@ -24,6 +25,33 @@ class GenAIHubOrchestrationError(BaseLLMException):
         super().__init__(status_code=status_code, message=message)
         self.status_code = status_code
         self.message = message
+
+
+def _raise_sap_stream_error(raw_json_str: str) -> None:
+    """Raise the appropriate litellm exception for an in-stream SAP error event.
+
+    ``to_openai_chunk`` raises ``ValueError(json.dumps(event_obj))`` for in-stream
+    error objects. This maps that payload to a typed litellm exception: a context
+    window error when SAP reports the prompt is too long, otherwise a generic
+    orchestration error.
+    """
+    try:
+        event = json.loads(raw_json_str)
+    except Exception:
+        event = {}
+    message = raw_json_str
+    if isinstance(event, dict):
+        err = event.get("error") or {}
+        if isinstance(err, dict):
+            message = err.get("message", raw_json_str)
+
+    if "prompt is too long" in message.lower():
+        raise litellm.ContextWindowExceededError(
+            message=message,
+            model="",
+            llm_provider="sap",
+        )
+    raise GenAIHubOrchestrationError(502, message)
 
 
 # -------------------------------
@@ -53,6 +81,46 @@ class _StreamParser:
     """Normalize orchestration streaming events into OpenAI-like chunks."""
 
     @staticmethod
+    def _strip_empty_logprobs(payload: dict) -> None:
+        """Drop empty ``logprobs`` objects from each choice before validation.
+
+        SAP orchestration chunks often carry ``logprobs`` with all-null content
+        (e.g. ``{"content": null, "refusal": null}``). Validating that into an
+        openai-SDK ``ChoiceLogprobs`` produces a nested Pydantic model whose
+        serializer is left unbuilt (``MockValSer``). When the surrounding
+        ``ModelResponseStream`` is later serialized with ``model_dump()`` it
+        recurses into that object and raises
+        ``'MockValSer' object is not an instance of 'SchemaSerializer'``.
+        Removing the empty logprobs avoids creating that object at all.
+        """
+        choices = payload.get("choices")
+        if not isinstance(choices, list):
+            return
+        for choice in choices:
+            if not isinstance(choice, dict):
+                continue
+            lp = choice.get("logprobs")
+            # Treat None or an all-null/empty logprobs mapping as "not present".
+            if lp is None or (isinstance(lp, dict) and not any(v is not None for v in lp.values())):
+                choice.pop("logprobs", None)
+
+    @staticmethod
+    def _validate_chunk(payload: object) -> OpenAIChatCompletionChunk:
+        """Build an OpenAIChatCompletionChunk with problem fields normalized.
+
+        Strips empty ``logprobs`` (see ``_strip_empty_logprobs``) and normalizes
+        the ``usage`` object into litellm's ``Usage`` type. Both the raw
+        openai-SDK ``ChoiceLogprobs`` and ``CompletionUsage`` objects carry an
+        unbuilt serializer that crashes the downstream ``model_dump()``.
+        """
+        if isinstance(payload, dict):
+            _StreamParser._strip_empty_logprobs(payload)
+        chunk = OpenAIChatCompletionChunk.model_validate(payload)
+        if chunk.usage is not None:
+            chunk.usage = litellm.Usage(**chunk.usage.model_dump())
+        return chunk
+
+    @staticmethod
     def _from_orchestration_result(evt: object) -> OpenAIChatCompletionChunk | None:
         """
         Accepts orchestration_result shape and maps it to an OpenAI-like *chunk*.
@@ -63,7 +131,7 @@ class _StreamParser:
             return None
         orc: Final = require_get(orc_value)
 
-        return OpenAIChatCompletionChunk.model_validate(
+        return _StreamParser._validate_chunk(
             {
                 "id": orc.get("id") or event.get("request_id") or "stream-chunk",
                 "object": orc.get("object") or "chat.completion.chunk",
@@ -101,7 +169,7 @@ class _StreamParser:
             # ensure it looks like an OpenAI chunk
             if not json_contains(fr, "object"):
                 set_item(fr, "object", "chat.completion.chunk")
-            return OpenAIChatCompletionChunk.model_validate(fr)
+            return _StreamParser._validate_chunk(fr)
 
         # Orchestration incremental delta
         if json_contains(event_obj, "orchestration_result"):
@@ -109,7 +177,7 @@ class _StreamParser:
 
         # Already an OpenAI-like chunk
         if json_contains(event_obj, "choices") and json_contains(event_obj, "object"):
-            return OpenAIChatCompletionChunk.model_validate(event_obj)
+            return _StreamParser._validate_chunk(event_obj)
 
         # Unknown / heartbeat / metrics
         return None
@@ -162,7 +230,7 @@ class SAPStreamIterator:
                 chunk = _StreamParser.to_openai_chunk(dict(normalize_stream_event(obj)))
             except ValueError as e:
                 self._safe_close()
-                raise e
+                _raise_sap_stream_error(str(e))
 
             if chunk is None:
                 continue
@@ -233,7 +301,7 @@ class AsyncSAPStreamIterator:
                 chunk = _StreamParser.to_openai_chunk(dict(normalize_stream_event(obj)))
             except ValueError as e:
                 await self._aclose()
-                raise GenAIHubOrchestrationError(502, str(e))
+                _raise_sap_stream_error(str(e))
 
             if chunk is None:
                 continue
